@@ -18,9 +18,16 @@ else:
 REPO = 'repos/' + ci.PUBLIC_REPOSITORY + '/'
 IMAGE = 'ghcr.io/megamen32/gptadmin-haos-addons'
 LEGACY = 'actions/workflows/350593334'
+PUBLISHER = 'actions/workflows/407620373'
 SOURCE = Path('gptadmin-source')
 APP = 'gptadmin_hub_standby'
 PAYLOAD = (APP, 'README.md', 'repository.yaml', 'SOURCE.json')
+# Release-bundle asset names of the withheld shape, derived from the CI pairs.
+FULL_BUNDLES = tuple(
+    f"gptadmin-{platform}-{arch}-{edition}.{extension}"
+    for platform, extension in (("windows", "zip"), ("macos", "tar.gz"),
+                                ("ubuntu", "tar.gz"), ("android", "tar.gz"))
+    for arch in ("x64", "arm64") for edition in ("full", "client"))
 
 
 def get(path):
@@ -45,6 +52,9 @@ def fence(read):
     for status in ('queued', 'in_progress', 'requested', 'waiting', 'pending'):
         result = read(LEGACY + '/runs?status=' + status)
         require(result['total_count'] == 0 and result['workflow_runs'] == [], 'legacy run outstanding')
+    publisher = read(PUBLISHER)
+    require(publisher['id'] == 407620373 and publisher['state'] == 'active',
+            'full release publisher must stay active')
 
 
 def page(result, key):
@@ -52,29 +62,135 @@ def page(result, key):
     return result[key]
 
 
-def verify(sha, version, read=get):
+def verify_run_jobs(read, run, gate):
+    jobs = page(read(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"), 'jobs')
+    require(gate in {j['name'] for j in jobs} and all(j['run_id'] == run['id'] and
+            j['run_attempt'] == run['run_attempt'] and j['head_sha'] == run['head_sha'] and
+            j['conclusion'] == 'success' and j['status'] == 'completed' for j in jobs), 'incomplete jobs')
+
+
+def verify_exact_run(read, run, sha):
+    require(run['head_sha'] == sha and run['status'] == 'completed' and run['conclusion'] == 'success',
+            'source run not successful')
+
+
+def verify_ci_run_artifacts(artifacts, identity):
+    """The CI attempt owns only node and native artifacts; the release matrix
+    builds full bundles itself. Node legs may come from different attempts of
+    the same run after a failed-job rerun, so every artifact is matched by its
+    exact name and owned by the exact run, never by an assumed single attempt."""
+    def owned(artifact):
+        owner = artifact.get('workflow_run') or {}
+        require(any(owner.get(key) != value for key, value in
+                (('id', identity.run_id), ('repository_id', identity.repository_id),
+                 ('head_repository_id', identity.repository_id),
+                 ('head_branch', 'main'), ('head_sha', identity.source))) is False,
+                'artifact belongs to a different run, repository or source')
+        require(artifact.get('expired') is False and type(artifact.get('size_in_bytes')) is int
+                and artifact['size_in_bytes'] > 0, 'release artifact is expired or empty')
+        require(artifact.get('digest', '').startswith('sha256:'), 'artifact has no digest')
+    for pair in ci.NODE_PAIRS:
+        prefix = f'gptadmin-node-{pair}-{identity.source}-'
+        found = [a for a in artifacts if isinstance(a.get('name'), str) and a['name'].startswith(prefix)]
+        require(len(found) == 1, f'missing or duplicated node CI artifact for {pair}')
+        owned(found[0])
+    native = {}
+    for platform in ('windows', 'macos'):
+        prefix = f'native-{platform}-{identity.source}-attempt-'
+        found = [a for a in artifacts if isinstance(a.get('name'), str) and a['name'].startswith(prefix)]
+        require(len(found) == 1, f'missing or duplicated native CI artifact for {platform}')
+        owned(found[0])
+        native[platform] = int(found[0]['name'][len(prefix):])
+    require(len(set(native.values())) == 1, 'native desktop artifacts span several attempts')
+
+
+def verify_withheld_release(identity, version, fetch, fetch_asset):
+    """Reconcile the withheld shape: one full release carries the node packages."""
+    tag = f"v{version}"
+    release = fetch(f"repos/{identity.repository}/releases/tags/{tag}", 30)
+    require(release.get("tag_name") == tag and release.get("target_commitish") == identity.source
+            and release.get("draft") is False and release.get("prerelease") is False
+            and isinstance(release.get("published_at"), str) and release["published_at"],
+            "existing release is not published for this exact source")
+    withheld = f"Node packages ship inside this full release; there is no node-v{version} release for it."
+    require(withheld in release.get("body", "").splitlines(),
+            "release body does not declare the withheld node shape")
+    try:
+        fetch(f"repos/{identity.repository}/git/ref/tags/node-v{version}-{identity.source[:12]}", 30)
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise ValueError("withheld release must not have a node-v tag")
+    assets = release.get("assets")
+    require(isinstance(assets, list) and len({a.get("name") for a in assets}) == len(assets)
+            and all(a.get("state") == "uploaded" and re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest") or "")
+                    and type(a.get("size")) is int and a["size"] > 0 for a in assets),
+            "withheld release asset metadata is incomplete or duplicated")
+    remote = {a["name"]: a for a in assets}
+    expected = set(FULL_BUNDLES) | {"gptadmin-checksums.txt", "gptadmin-release-matrix.json",
+                                    "desktop-installers.json"}
+    expected |= {f"gptadmin-node-{pair}.tar.gz{suffix}" for pair in ci.NODE_PAIRS
+                 for suffix in ("", ".sha256")}
+    manifest_asset = remote.get("desktop-installers.json")
+    require(manifest_asset is not None and manifest_asset["size"] <= ci.desktop.MAX_MANIFEST_BYTES,
+            "existing release is missing its bounded desktop manifest")
+    data = fetch_asset(f"repos/{identity.repository}/releases/assets/{manifest_asset['id']}", 30)
+    require(isinstance(data, bytes) and len(data) == manifest_asset["size"]
+            and "sha256:" + hashlib.sha256(data).hexdigest() == manifest_asset["digest"],
+            "downloaded desktop manifest digest or size differs from GitHub")
+    manifest = ci.desktop.parse_json(data)
+    public_files = ci.desktop.validate_manifest(manifest, identity.source, version)
+    expected |= {item["file"] for item in public_files}
+    for item in public_files:
+        asset = remote.get(item["file"])
+        require(asset is not None and asset["size"] == item["bytes"]
+                and asset["digest"] == "sha256:" + item["sha256"],
+                "published desktop asset differs from its verified manifest")
+    checksums_asset = remote.get("gptadmin-checksums.txt")
+    data = fetch_asset(f"repos/{identity.repository}/releases/assets/{checksums_asset['id']}", 30)
+    entries = {}
+    for line in data.decode("ascii").splitlines():
+        parts = line.split("  ")
+        require(len(parts) == 2 and re.fullmatch(r"[0-9a-f]{64}", parts[0])
+                and parts[1].startswith("build/"), "released checksum list has an unexpected line")
+        entries[parts[1].split("/", 1)[1]] = parts[0]
+    require(set(entries) == set(FULL_BUNDLES), "released checksum list differs from the bundle set")
+    for name, digest in entries.items():
+        require(remote[name]["digest"] == "sha256:" + digest,
+                "released bundle differs from its checksum entry")
+    for pair in ci.NODE_PAIRS:
+        package = f"gptadmin-node-{pair}.tar.gz"
+        sidecar = remote[f"{package}.sha256"]
+        data = fetch_asset(f"repos/{identity.repository}/releases/assets/{sidecar['id']}", 30)
+        parts = data.decode("ascii").strip().split("  ")
+        require(len(parts) == 2 and parts[1] == package and re.fullmatch(r"[0-9a-f]{64}", parts[0]),
+                "node sidecar has an unexpected line")
+        require(remote[package]["digest"] == "sha256:" + parts[0],
+                "node package differs from its released sidecar")
+    require(set(remote) == expected, "existing release asset set is incomplete or duplicated")
+
+
+def verify(sha, version, read=get, fetch_asset=None):
+    fetch_asset = fetch_asset or ci.github_asset_bytes
     require(read('git/ref/heads/main')['object']['sha'] == sha, 'stale public main')
     runs = page(read(f'actions/runs?head_sha={sha}&per_page=100'), 'workflow_runs')
     product, = [r for r in runs if r['workflow_id'] == 381556670 and r['event'] == 'push']
-    publisher, = [r for r in runs if r['workflow_id'] == 390357244 and r['conclusion'] == 'success']
+    publisher, = [r for r in runs if r['workflow_id'] == 407620373 and r['conclusion'] == 'success']
     identity = ci.Identity(ci.PUBLIC_REPOSITORY, 1235588595, sha, product['id'], product['run_attempt'])
     ci.validate_run(product, identity)
     require(re.fullmatch(r'.*\nSource-Commit: [a-f0-9]{40}\s*', product['head_commit']['message'], re.S)
             and product['head_commit']['id'] == sha, 'missing snapshot provenance')
-    require(publisher['path'] == '.github/workflows/publish-node-release.yml'
-            and publisher['event'] == 'workflow_run' and publisher['head_branch'] == 'main'
+    require(publisher['path'] == '.github/workflows/publish-full-release.yml'
+            and publisher['event'] == 'workflow_dispatch' and publisher['head_branch'] == 'main'
             and all(publisher[k]['id'] == identity.repository_id and
                     publisher[k]['full_name'] == identity.repository for k in ('repository', 'head_repository')),
             'foreign publisher')
-    for run, gate in ((product, 'Public product CI gate'), (publisher, 'build-test-publish')):
-        require(run['head_sha'] == sha and run['status'] == 'completed' and run['conclusion'] == 'success',
-                'source run not successful')
-        jobs = page(read(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"), 'jobs')
-        require(gate in {j['name'] for j in jobs} and all(j['run_id'] == run['id'] and
-                j['run_attempt'] == run['run_attempt'] and j['head_sha'] == sha and
-                j['conclusion'] == 'success' and j['status'] == 'completed' for j in jobs), 'incomplete jobs')
+    verify_exact_run(read, product, sha)
+    verify_exact_run(read, publisher, sha)
+    verify_run_jobs(read, product, 'Public product CI gate')
+    verify_run_jobs(read, publisher, 'Verify and publish the complete release')
     artifacts = page(read(f'actions/runs/{identity.run_id}/artifacts?per_page=100'), 'artifacts')
-    require(ci.validate_artifacts(artifacts, identity, time.time()), 'missing CI artifacts')
+    verify_ci_run_artifacts(artifacts, identity)
     private = product['head_commit']['message'].split('Source-Commit: ')[-1].strip()
     def evidence(path, timeout):
         result = read(path.removeprefix(REPO))
@@ -84,7 +200,7 @@ def verify(sha, version, read=get):
                 require([line for line in lines if line.startswith(key + ':')] == [f'{key}: {value}'],
                         'release provenance mismatch')
         return result
-    ci.verify_completed_release(identity, int(version), fetch=evidence)
+    verify_withheld_release(identity, int(version), evidence, fetch_asset)
     return [identity.run_id, identity.attempt, publisher['id'], publisher['run_attempt']]
 
 RELEVANT = ("VERSION", "deploy/server01/gptadmin_hub_standby/", "go-hub/",

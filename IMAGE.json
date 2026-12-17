@@ -1,16 +1,16 @@
 {
   "source": {
-    "source_ref": "fd138fca43f44f0fb41f0065e77d956590f160d3",
-    "app_version": "1.0.1246",
-    "node_version": "1246",
+    "source_ref": "ff000bdab08d8da83999079ec702da7b0a3329e1",
+    "app_version": "1.0.1249",
+    "node_version": "1249",
     "architecture": "aarch64",
     "image": "ghcr.io/megamen32/gptadmin-haos-addons"
   },
-  "digest": "sha256:2a0247528d8117352584d622e1eb57cfa87173be44192639a6481f848c2b4b93",
+  "digest": "sha256:65ab8efd697b96e0261f25b28145474e6d721c5b8bd8e3dd28aca35f841e7fbb",
   "runs": [
-    49134310371,
-    1,
-    49134313206,
+    50098707023,
+    2,
+    50107478391,
     1
   ]
 }

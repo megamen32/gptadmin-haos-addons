@@ -179,6 +179,96 @@ def build_world(*, node_tag=False, checksums=None, sidecar=None, manifest=None,
     return read, fetch_asset
 
 
+MANUAL_BRANCH = 'release/' + VERSION
+DIAGNOSTIC_JOB = 'Desktop installers / Windows standalone Scheduler update and rollback'
+MANUAL_ARCHIVES = tuple(
+    f'gptadmin-full-{platform}_{arch}-{SHA}-{PRODUCT_ATTEMPT}'
+    for platform in ('linux', 'darwin', 'windows', 'android')
+    for arch in ('amd64', 'arm64')
+) + tuple(
+    f'native-{platform}-evidence-{SHA}-attempt-{PRODUCT_ATTEMPT}'
+    for platform in ('windows', 'macos')
+)
+
+
+def manual_world(fault=None):
+    original_read, fetch_asset = build_world()
+    def read(path, timeout=30):
+        result = original_read(path, timeout)
+        if path.startswith('actions/runs?head_sha='):
+            product = result['workflow_runs'][0]
+            product.update(event='workflow_dispatch', head_branch=MANUAL_BRANCH)
+            if fault == 'foreign owner':
+                product['head_repository'] = {'id': 42, 'full_name': 'another/fork'}
+            if fault == 'wrong source':
+                product['head_sha'] = '0' * 40
+            if fault == 'wrong version branch':
+                product['head_branch'] = 'release/9999'
+            if fault == 'untrusted event':
+                product['event'] = 'pull_request'
+            if fault == 'wrong workflow':
+                product['workflow_id'] += 1
+            if fault == 'no publisher':
+                result['workflow_runs'].pop()
+                result['total_count'] -= 1
+            if fault == 'duplicate CI id':
+                result['workflow_runs'].append(dict(product))
+                result['total_count'] += 1
+        if path.startswith(f'actions/runs/{PRODUCT_RUN}/attempts/'):
+            skipped = 'Required release build' if fault == 'required skip' else DIAGNOSTIC_JOB
+            base_job = result['jobs'][0]
+            result['jobs'].append(dict(base_job, name=skipped, conclusion='skipped'))
+            for pair in provenance.MANUAL_RELEASE_PAIRS:
+                job = dict(base_job, name=f'Release bundles ({pair})')
+                if pair == 'linux_amd64':
+                    job['steps'] = [dict(name=provenance.MANUAL_RELEASE_LIFECYCLE,
+                                         status='completed', conclusion='success')]
+                result['jobs'].append(job)
+            result['jobs'] += [dict(base_job, name=name) for name in provenance.MANUAL_DESKTOP_JOBS]
+            result['total_count'] = len(result['jobs'])
+        if path.startswith(f'actions/runs/{PRODUCT_RUN}/artifacts'):
+            for artifact in result['artifacts']:
+                artifact['workflow_run']['head_branch'] = MANUAL_BRANCH
+                if artifact['name'].startswith('gptadmin-node-'):
+                    artifact['name'] = artifact['name'].rsplit('-', 1)[0] + f'-{PRODUCT_ATTEMPT}'
+            base = result['artifacts'][0]
+            result['artifacts'] += [dict(base, name=name, id=100 + i)
+                                    for i, name in enumerate(MANUAL_ARCHIVES)]
+            if fault == 'wrong artifact branch':
+                first = result['artifacts'][0]
+                first['workflow_run'] = dict(first['workflow_run'], head_branch='main')
+            if fault == 'wrong artifact attempt':
+                result['artifacts'][-1]['name'] = result['artifacts'][-1]['name'].rsplit('-', 1)[0] + '-99'
+            result['total_count'] = len(result['artifacts'])
+        if path == 'releases/tags/v' + VERSION:
+            if fault == 'unbound release run':
+                result['body'] = result['body'].replace(f'Public CI run: {PRODUCT_RUN}', 'Public CI run: 999')
+            if fault == 'duplicate release run':
+                result['body'] += f'Public CI run: {PRODUCT_RUN}\n'
+            if fault == 'wrong release target':
+                result['target_commitish'] = '0' * 40
+        return result
+    return read, fetch_asset
+
+
+def test_released_full_dispatch_and_only_known_optional_skip_verifies():
+    read, fetch_asset = manual_world()
+    assert provenance.verify(SHA, VERSION, read, fetch_asset) == [
+        PRODUCT_RUN, PRODUCT_ATTEMPT, PUBLISHER_RUN, PUBLISHER_ATTEMPT,
+    ]
+
+
+@pytest.mark.parametrize('fault', [
+    'foreign owner', 'wrong source', 'wrong version branch', 'untrusted event', 'wrong workflow',
+    'no publisher', 'duplicate CI id', 'required skip', 'wrong artifact branch', 'wrong artifact attempt',
+    'unbound release run', 'duplicate release run', 'wrong release target',
+])
+def test_released_dispatch_rejects_mismatched_evidence(fault):
+    read, fetch_asset = manual_world(fault)
+    with pytest.raises(ValueError):
+        provenance.verify(SHA, VERSION, read, fetch_asset)
+
+
 def test_positive_fixture_verifies():
     read, fetch_asset = build_world()
     assert provenance.verify(SHA, VERSION, read, fetch_asset) == [

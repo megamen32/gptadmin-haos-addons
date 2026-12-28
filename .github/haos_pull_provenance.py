@@ -17,6 +17,8 @@ else:
 
 REPO = 'repos/' + ci.PUBLIC_REPOSITORY + '/'
 IMAGE = 'ghcr.io/megamen32/gptadmin-haos-addons'
+PRODUCT_REPOSITORY = 'megamen32/bezhands'
+PRODUCT_REPOSITORY_ID = 1235588595
 LEGACY = 'actions/workflows/350593334'
 PUBLISHER = 'actions/workflows/407620373'
 SOURCE = Path('gptadmin-source')
@@ -244,10 +246,12 @@ def verify(sha, version, read=get, fetch_asset=None):
         require(branch == 'release/' + version and product['path'] == ci.WORKFLOW_PATH
                 and product['name'] == 'Public Product CI'
                 and all(product[k]['id'] == identity.repository_id and
-                        product[k]['full_name'] == identity.repository for k in ('repository', 'head_repository')),
+                        product[k]['full_name'] == PRODUCT_REPOSITORY
+                        for k in ('repository', 'head_repository')),
                 'foreign manual Public Product CI run')
     else:
-        ci.validate_run(product, identity)
+        ci.validate_run(product, identity, source_repository=PRODUCT_REPOSITORY,
+                        source_repository_id=PRODUCT_REPOSITORY_ID)
     require(re.fullmatch(r'.*\nSource-Commit: [a-f0-9]{40}\s*', product['head_commit']['message'], re.S)
             and product['head_commit']['id'] == sha, 'missing snapshot provenance')
     require(publisher['path'] == '.github/workflows/publish-full-release.yml'

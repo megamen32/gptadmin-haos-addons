@@ -42,6 +42,41 @@ def _run(run_id, attempt, workflow_id, path, event, commit_message):
     }
 
 
+def test_validate_run_accepts_explicit_cross_repository_source():
+    run = _run(PRODUCT_RUN, PRODUCT_ATTEMPT, 381556670,
+               '.github/workflows/public-ci.yml', 'push', 'Source-Commit: ' + SHA)
+    run['repository'] = {'id': 1235588595, 'full_name': 'megamen32/bezhands'}
+    run['head_repository'] = {'id': 1235588595, 'full_name': 'megamen32/bezhands'}
+    identity = provenance.ci.Identity(provenance.ci.PUBLIC_REPOSITORY,
+                                      1235588595, SHA, PRODUCT_RUN, PRODUCT_ATTEMPT)
+
+    provenance.ci.validate_run(run, identity,
+                               source_repository='megamen32/bezhands', source_repository_id=1235588595)
+
+
+def test_validate_run_rejects_unexpected_source_repository():
+    run = _run(PRODUCT_RUN, PRODUCT_ATTEMPT, 381556670,
+               '.github/workflows/public-ci.yml', 'push', 'Source-Commit: ' + SHA)
+    run['head_repository'] = {'id': 42, 'full_name': 'someone/else'}
+    identity = provenance.ci.Identity(provenance.ci.PUBLIC_REPOSITORY,
+                                      1235588595, SHA, PRODUCT_RUN, PRODUCT_ATTEMPT)
+
+    with pytest.raises(ValueError, match='source repository identity'):
+        provenance.ci.validate_run(run, identity,
+                                   source_repository='megamen32/bezhands', source_repository_id=1235588595)
+
+
+def test_validate_run_keeps_same_repository_default():
+    run = _run(PRODUCT_RUN, PRODUCT_ATTEMPT, 381556670,
+               '.github/workflows/public-ci.yml', 'push', 'Source-Commit: ' + SHA)
+    run['repository'] = {'id': 1235588595, 'full_name': provenance.ci.PUBLIC_REPOSITORY}
+    run['head_repository'] = {'id': 1235588595, 'full_name': provenance.ci.PUBLIC_REPOSITORY}
+    identity = provenance.ci.Identity(provenance.ci.PUBLIC_REPOSITORY,
+                                      1235588595, SHA, PRODUCT_RUN, PRODUCT_ATTEMPT)
+
+    provenance.ci.validate_run(run, identity)
+
+
 def _asset(name, digest=None, size=None):
     return {'name': name, 'id': abs(hash(name)) % (10 ** 9) + 1, 'state': 'uploaded',
             'digest': 'sha256:' + (digest or _digest(name.encode())),
@@ -55,6 +90,8 @@ def build_world(*, node_tag=False, checksums=None, sidecar=None, manifest=None,
               '330cd53beac1f19700b2dedd73ea0b844c39e08b\n')
     product = _run(PRODUCT_RUN, PRODUCT_ATTEMPT, 381556670,
                    '.github/workflows/public-ci.yml', 'push', commit)
+    product['repository'] = {'id': 1235588595, 'full_name': 'megamen32/bezhands'}
+    product['head_repository'] = {'id': 1235588595, 'full_name': 'megamen32/bezhands'}
     resolved_publisher = publisher or _run(PUBLISHER_RUN, PUBLISHER_ATTEMPT, 407620373,
                                            '.github/workflows/publish-full-release.yml',
                                            'workflow_dispatch', commit)

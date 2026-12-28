@@ -60,7 +60,8 @@ def _hash_and_size(value: dict) -> None:
         raise ValueError("desktop artifact has no valid SHA256 and byte count")
 
 
-def _metadata(value: dict, platform: str, source: str, version: int) -> tuple[str, bool]:
+def _metadata(value: dict, platform: str, source: str, version: int,
+              product_name: str = "gptadmin") -> tuple[str, bool]:
     if not isinstance(value, dict):
         raise ValueError("desktop build metadata must be an object")
     if value.get("source_commit") != source or type(value.get("build_version")) is not int or value["build_version"] != version:
@@ -71,7 +72,7 @@ def _metadata(value: dict, platform: str, source: str, version: int) -> tuple[st
                 or value.get("platform") != "windows"
                 or value.get("version") != f"1.0.{version}.0"):
             raise ValueError("Windows installer format or product version differs from VERSION")
-        return WINDOWS_EXE, True
+        return f"{product_name}-setup.exe", True
     if (value.get("schema") != "gptadmin.macos-installer/v1"
             or value.get("version") != f"1.0.{version}"
             or value.get("architectures") != ["arm64", "x86_64"]
@@ -79,7 +80,7 @@ def _metadata(value: dict, platform: str, source: str, version: int) -> tuple[st
             or value.get("signing") not in {"developer-id", "ad-hoc-candidate"}):
         raise ValueError("macOS installer format, architecture or product version is invalid")
     ready = value["release_ready"]
-    name = MACOS_DMG if ready else MACOS_CANDIDATE
+    name = (MACOS_DMG if ready else MACOS_CANDIDATE) if product_name == "gptadmin" else f"{product_name}-macos.dmg"
     if value.get("artifact") != name:
         raise ValueError("macOS candidate/release artifact name disagrees with its gate")
     if ready and (value["signing"] != "developer-id"
@@ -91,12 +92,12 @@ def _metadata(value: dict, platform: str, source: str, version: int) -> tuple[st
 
 
 def _filenames(platform: str, artifact: str) -> set[str]:
-    metadata = WINDOWS_EXE + ".build.json" if platform == "windows" else "build-result.json"
+    metadata = artifact + ".build.json" if platform == "windows" else "build-result.json"
     return {artifact, artifact + ".sha256", metadata}
 
 
 def validate_manifest(manifest: dict, source: str, version: int,
-                      *, attempt: int | None = None) -> list[dict]:
+                      *, attempt: int | None = None, product_name: str = "gptadmin") -> list[dict]:
     """Return only public native files; a pending Mac candidate remains CI-only."""
     _identity(source, version)
     if (set(manifest) != {"schema", "source_commit", "build_version", "ci_attempt", "installers"}
@@ -114,7 +115,27 @@ def validate_manifest(manifest: dict, source: str, version: int,
     for platform, record in records.items():
         if not isinstance(record, dict):
             raise ValueError("desktop platform record must be an object")
-        artifact, ready = _metadata(record.get("build"), platform, source, version)
+        artifact, ready = _metadata(record.get("build"), platform, source, version, product_name)
+        if product_name != "gptadmin":
+            expected_status = "ready" if ready else "ad-hoc"
+            expected_files = _filenames(platform, artifact)
+            files = record.get("files")
+            if (set(record) != {"artifact", "build", "ci_artifact", "files", "status", "version"}
+                    or record.get("artifact") != artifact or record.get("status") != expected_status
+                    or record.get("version") != record["build"].get("version")
+                    or record.get("ci_artifact") != f"native-{platform}-{source}-attempt-{observed_attempt}"
+                    or not isinstance(files, list) or len(files) != len(expected_files)
+                    or any(not isinstance(item, dict) or set(item) != {"file", "sha256", "bytes"}
+                           for item in files)
+                    or {item["file"] for item in files} != expected_files):
+                raise ValueError("renamed desktop manifest differs from its exact CI artifact")
+            for item in files:
+                _hash_and_size(item)
+            binary = next(item for item in files if item["file"] == artifact)
+            if any(binary[key] != record["build"][key] for key in ("sha256", "bytes")):
+                raise ValueError("desktop binary digest differs from build metadata")
+            published.extend(item for item in files if ready or item["file"] != "build-result.json")
+            continue
         keys = {"status", "version", "ci_artifact", "files", "build"} | ({"artifact"} if ready else {"reason"})
         if (set(record) != keys or record.get("status") != ("ready" if ready else "pending")
                 or record.get("version") != record["build"]["version"]

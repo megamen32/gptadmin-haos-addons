@@ -17,8 +17,6 @@ else:
 
 REPO = 'repos/' + ci.PUBLIC_REPOSITORY + '/'
 IMAGE = 'ghcr.io/megamen32/gptadmin-haos-addons'
-PRODUCT_REPOSITORY = 'megamen32/bezhands'
-PRODUCT_REPOSITORY_ID = 1235588595
 LEGACY = 'actions/workflows/350593334'
 PUBLISHER = 'actions/workflows/407620373'
 SOURCE = Path('gptadmin-source')
@@ -27,6 +25,7 @@ PAYLOAD = (APP, 'README.md', 'repository.yaml', 'SOURCE.json')
 
 PRODUCT_WORKFLOW_ID = 381556670
 OPTIONAL_WINDOWS_DIAGNOSTIC = 'Desktop installers / Windows standalone Scheduler update and rollback'
+OPTIONAL_MAIN_DEV_RELEASE = 'Publish the tested build to the dev channel'
 MANUAL_RELEASE_PAIRS = tuple(f'{platform}_{arch}' for platform in ('linux', 'darwin', 'windows', 'android')
                              for arch in ('amd64', 'arm64'))
 MANUAL_RELEASE_LIFECYCLE = 'Check the exact release Ubuntu package through its lifecycle'
@@ -79,7 +78,7 @@ def verify_run_jobs(read, run, gate, *, product=False, manual=False):
             and all(j['run_id'] == run['id'] and j['run_attempt'] == run['run_attempt']
                     and j['head_sha'] == run['head_sha'] and j['status'] == 'completed'
                     and (j['conclusion'] == 'success' or (product and j['conclusion'] == 'skipped'
-                         and j['name'] == OPTIONAL_WINDOWS_DIAGNOSTIC))
+                         and j['name'] in {OPTIONAL_WINDOWS_DIAGNOSTIC, OPTIONAL_MAIN_DEV_RELEASE}))
                     for j in jobs), 'incomplete jobs')
     require(sum(j['name'] == OPTIONAL_WINDOWS_DIAGNOSTIC for j in jobs) <= 1,
             'duplicate optional Windows diagnostic')
@@ -131,11 +130,15 @@ def verify_ci_run_artifacts(artifacts, identity, *, branch="main", manual=False)
             require(type(aid) is int and aid > 0 and aid not in seen_ids, 'invalid release artifact ID')
             seen_ids.add(aid)
         return
+    missing_nodes = set()
     for pair in ci.NODE_PAIRS:
         prefix = f'gptadmin-node-{pair}-{identity.source}-'
         found = [a for a in artifacts if isinstance(a.get('name'), str) and a['name'].startswith(prefix)]
-        require(len(found) == 1, f'missing or duplicated node CI artifact for {pair}')
-        owned(found[0])
+        if not found:
+            missing_nodes.add(pair)
+        else:
+            require(len(found) == 1, f'missing or duplicated node CI artifact for {pair}')
+            owned(found[0])
     native = {}
     for platform in ('windows', 'macos'):
         prefix = f'native-{platform}-{identity.source}-attempt-'
@@ -144,6 +147,7 @@ def verify_ci_run_artifacts(artifacts, identity, *, branch="main", manual=False)
         owned(found[0])
         native[platform] = int(found[0]['name'][len(prefix):])
     require(len(set(native.values())) == 1, 'native desktop artifacts span several attempts')
+    return missing_nodes
 
 
 def verify_withheld_release(identity, version, fetch, fetch_asset):
@@ -210,6 +214,93 @@ def verify_withheld_release(identity, version, fetch, fetch_asset):
         require(remote[package]["digest"] == "sha256:" + parts[0],
                 "node package differs from its released sidecar")
     require(set(remote) == expected, "existing release asset set is incomplete or duplicated")
+    return set(ci.NODE_PAIRS)
+
+
+def verify_bezhands_withheld_release(identity, version, fetch, fetch_asset):
+    """Verify the renamed product's exact release assets and checksum-backed node bundles."""
+    tag = f"v{version}"
+    release = fetch(f"repos/{identity.repository}/releases/tags/{tag}", 30)
+    require(release.get("tag_name") == tag and release.get("target_commitish") == identity.source
+            and release.get("draft") is False and release.get("prerelease") is False
+            and isinstance(release.get("published_at"), str) and release["published_at"],
+            "existing release is not published for this exact source")
+    lines = release.get("body", "").splitlines()
+    require(f"Public source: {identity.source}" in lines, "release does not bind the exact public source")
+    names = {
+        *(f"bezhands-{platform}-{arch}-{edition}.{extension}"
+          for platform, extension in (("windows", "zip"), ("macos", "tar.gz"),
+                                      ("ubuntu", "tar.gz"), ("android", "tar.gz"))
+          for arch in ("x64", "arm64") for edition in ("full", "client")),
+        *(f"bezhands-full-{platform}-{arch}.tar.gz{suffix}"
+          for platform in ("linux", "darwin") for arch in ("amd64", "arm64")
+          for suffix in ("", ".sha256")),
+        "bezhands-checksums.txt", "bezhands-release-matrix.json", "bezhands-desktop-installers.json",
+    }
+    assets = release.get("assets")
+    require(isinstance(assets, list) and all(isinstance(a, dict) for a in assets)
+            and len({a.get("name") for a in assets}) == len(assets),
+            "existing release asset set is incomplete or duplicated")
+    remote = {a["name"]: a for a in assets}
+    require(names <= set(remote), "existing release is missing required assets")
+    require(all(type(a.get("id")) is int and a["id"] > 0 for a in assets)
+            and len({a["id"] for a in assets}) == len(assets),
+            "existing release asset IDs are incomplete or duplicated")
+    for name in names:
+        asset = remote[name]
+        require(asset.get("state") == "uploaded" and type(asset.get("size")) is int
+                and asset["size"] > 0 and re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest", "")),
+                "existing release asset metadata is incomplete")
+    checksum_asset = remote["bezhands-checksums.txt"]
+    checksums = fetch_asset(f"repos/{identity.repository}/releases/assets/{checksum_asset['id']}", 30)
+    require(isinstance(checksums, bytes) and len(checksums) == checksum_asset["size"]
+            and "sha256:" + hashlib.sha256(checksums).hexdigest() == checksum_asset["digest"],
+            "downloaded release checksums differ from GitHub")
+    entries = {}
+    for line in checksums.decode("ascii").splitlines():
+        parts = line.split("  ")
+        require(len(parts) == 2 and re.fullmatch(r"[0-9a-f]{64}", parts[0])
+                and parts[1].startswith("build/"), "released checksum list has an unexpected line")
+        entries[parts[1].split("/", 1)[1]] = parts[0]
+    require(len(entries) == len(checksums.decode("ascii").splitlines()),
+            "released checksum list contains duplicate names")
+    core_bundles = {name for name in names if name.startswith("bezhands-")
+                    and name.endswith((".tar.gz", ".zip"))
+                    and not name.startswith("bezhands-full-")}
+    require(set(entries) == core_bundles, "released checksum list differs from the bundle set")
+    for name, checksum in entries.items():
+        require(remote[name]["digest"] == "sha256:" + checksum,
+                "released bundle differs from its checksum entry")
+    manifest_asset = remote["bezhands-desktop-installers.json"]
+    require(manifest_asset["size"] <= ci.desktop.MAX_MANIFEST_BYTES,
+            "existing release is missing its bounded desktop manifest")
+    manifest_data = fetch_asset(f"repos/{identity.repository}/releases/assets/{manifest_asset['id']}", 30)
+    require(isinstance(manifest_data, bytes) and len(manifest_data) == manifest_asset["size"]
+            and "sha256:" + hashlib.sha256(manifest_data).hexdigest() == manifest_asset["digest"],
+            "downloaded desktop manifest digest or size differs from GitHub")
+    manifest = ci.desktop.parse_json(manifest_data)
+    public_files = ci.desktop.validate_manifest(manifest, identity.source, version,
+                                                product_name="bezhands")
+    names |= {item["file"] for item in public_files}
+    require(set(remote) == names, "existing release asset set is incomplete or duplicated")
+    for item in public_files:
+        asset = remote.get(item["file"])
+        require(asset is not None and asset["size"] == item["bytes"]
+                and asset["digest"] == "sha256:" + item["sha256"],
+                "published desktop asset differs from its verified manifest")
+    for platform in ("linux", "darwin"):
+        for arch in ("amd64", "arm64"):
+            name = f"bezhands-full-{platform}-{arch}.tar.gz"
+            checksum_asset = remote[name + ".sha256"]
+            sidecar_data = fetch_asset(f"repos/{identity.repository}/releases/assets/{checksum_asset['id']}", 30)
+            require(isinstance(sidecar_data, bytes) and len(sidecar_data) == checksum_asset["size"]
+                    and "sha256:" + hashlib.sha256(sidecar_data).hexdigest() == checksum_asset["digest"],
+                    "downloaded node bundle sidecar digest or size differs from GitHub")
+            parts = sidecar_data.decode("ascii").strip().split("  ")
+            require(len(parts) == 2 and parts[1] == name and re.fullmatch(r"[0-9a-f]{64}", parts[0])
+                    and remote[name]["digest"] == "sha256:" + parts[0],
+                    "released node bundle differs from its sidecar")
+    return set(ci.NODE_PAIRS)
 
 
 def published_ci_run(release, sha, version):
@@ -246,12 +337,11 @@ def verify(sha, version, read=get, fetch_asset=None):
         require(branch == 'release/' + version and product['path'] == ci.WORKFLOW_PATH
                 and product['name'] == 'Public Product CI'
                 and all(product[k]['id'] == identity.repository_id and
-                        product[k]['full_name'] == PRODUCT_REPOSITORY
+                        product[k]['full_name'] == identity.repository
                         for k in ('repository', 'head_repository')),
                 'foreign manual Public Product CI run')
     else:
-        ci.validate_run(product, identity, source_repository=PRODUCT_REPOSITORY,
-                        source_repository_id=PRODUCT_REPOSITORY_ID)
+        ci.validate_run(product, identity)
     require(re.fullmatch(r'.*\nSource-Commit: [a-f0-9]{40}\s*', product['head_commit']['message'], re.S)
             and product['head_commit']['id'] == sha, 'missing snapshot provenance')
     require(publisher['path'] == '.github/workflows/publish-full-release.yml'
@@ -264,7 +354,7 @@ def verify(sha, version, read=get, fetch_asset=None):
     verify_run_jobs(read, product, 'Public product CI gate', product=True, manual=manual)
     verify_run_jobs(read, publisher, 'Verify and publish the complete release')
     artifacts = page(read(f'actions/runs/{identity.run_id}/artifacts?per_page=100'), 'artifacts')
-    verify_ci_run_artifacts(artifacts, identity, branch=branch, manual=manual)
+    missing_nodes = verify_ci_run_artifacts(artifacts, identity, branch=branch, manual=manual) or set()
     private = product['head_commit']['message'].split('Source-Commit: ')[-1].strip()
     def evidence(path, timeout):
         result = release if path == REPO + 'releases/tags/v' + version else read(path.removeprefix(REPO))
@@ -274,7 +364,13 @@ def verify(sha, version, read=get, fetch_asset=None):
                 require([line for line in lines if line.startswith(key + ':')] == [f'{key}: {value}'],
                         'release provenance mismatch')
         return result
-    verify_withheld_release(identity, int(version), evidence, fetch_asset)
+    release_assets = evidence(REPO + 'releases/tags/v' + version, 30).get('assets', [])
+    verify_asset_names = {asset.get('name') for asset in release_assets if isinstance(asset, dict)}
+    if 'bezhands-checksums.txt' in verify_asset_names:
+        release_nodes = verify_bezhands_withheld_release(identity, int(version), evidence, fetch_asset)
+    else:
+        release_nodes = verify_withheld_release(identity, int(version), evidence, fetch_asset)
+    require(missing_nodes <= release_nodes, 'missing CI node artifacts have no checksum-backed release proof')
     return [identity.run_id, identity.attempt, publisher['id'], publisher['run_attempt']]
 
 RELEVANT = ("VERSION", "deploy/server01/gptadmin_hub_standby/", "go-hub/",

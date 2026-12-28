@@ -37,12 +37,12 @@ def _run(run_id, attempt, workflow_id, path, event, commit_message):
         'event': event, 'path': path, 'head_branch': 'main', 'head_sha': SHA,
         'status': 'completed', 'conclusion': 'success', 'name': 'Public Product CI',
         'head_commit': {'id': SHA, 'message': commit_message},
-        'repository': {'id': 1235588595, 'full_name': 'megamen32/gptadmin_opensource'},
-        'head_repository': {'id': 1235588595, 'full_name': 'megamen32/gptadmin_opensource'},
+        'repository': {'id': 1235588595, 'full_name': 'megamen32/bezhands'},
+        'head_repository': {'id': 1235588595, 'full_name': 'megamen32/bezhands'},
     }
 
 
-def test_validate_run_accepts_explicit_cross_repository_source():
+def test_validate_run_accepts_product_repository_by_default():
     run = _run(PRODUCT_RUN, PRODUCT_ATTEMPT, 381556670,
                '.github/workflows/public-ci.yml', 'push', 'Source-Commit: ' + SHA)
     run['repository'] = {'id': 1235588595, 'full_name': 'megamen32/bezhands'}
@@ -50,8 +50,7 @@ def test_validate_run_accepts_explicit_cross_repository_source():
     identity = provenance.ci.Identity(provenance.ci.PUBLIC_REPOSITORY,
                                       1235588595, SHA, PRODUCT_RUN, PRODUCT_ATTEMPT)
 
-    provenance.ci.validate_run(run, identity,
-                               source_repository='megamen32/bezhands', source_repository_id=1235588595)
+    provenance.ci.validate_run(run, identity)
 
 
 def test_validate_run_rejects_unexpected_source_repository():
@@ -61,9 +60,8 @@ def test_validate_run_rejects_unexpected_source_repository():
     identity = provenance.ci.Identity(provenance.ci.PUBLIC_REPOSITORY,
                                       1235588595, SHA, PRODUCT_RUN, PRODUCT_ATTEMPT)
 
-    with pytest.raises(ValueError, match='source repository identity'):
-        provenance.ci.validate_run(run, identity,
-                                   source_repository='megamen32/bezhands', source_repository_id=1235588595)
+    with pytest.raises(ValueError, match='repository identity'):
+        provenance.ci.validate_run(run, identity)
 
 
 def test_validate_run_keeps_same_repository_default():
@@ -312,6 +310,22 @@ def test_positive_fixture_verifies():
         PRODUCT_RUN, PRODUCT_ATTEMPT, PUBLISHER_RUN, PUBLISHER_ATTEMPT]
 
 
+def test_missing_node_ci_artifacts_require_release_checksum_proof():
+    read, fetch_asset = build_world()
+    original = read
+
+    def patched(path, timeout=30):
+        data = original(path, timeout)
+        if path == f'actions/runs/{PRODUCT_RUN}/artifacts?per_page=100':
+            data['artifacts'] = [a for a in data['artifacts']
+                                 if not a['name'].startswith('gptadmin-node-')]
+            data['total_count'] = len(data['artifacts'])
+        return data
+
+    assert provenance.verify(SHA, VERSION, patched, fetch_asset) == [
+        PRODUCT_RUN, PRODUCT_ATTEMPT, PUBLISHER_RUN, PUBLISHER_ATTEMPT]
+
+
 def test_node_tag_present_while_withheld_fails():
     read, fetch_asset = build_world(node_tag=True)
     with pytest.raises(ValueError, match='withheld release must not have a node-v tag'):
@@ -340,6 +354,25 @@ def test_publisher_job_failure_fails():
     read, fetch_asset = build_world(publisher_jobs=jobs)
     with pytest.raises(ValueError, match='incomplete jobs'):
         provenance.verify(SHA, VERSION, read, fetch_asset)
+
+
+def test_main_push_allows_only_skipped_dev_channel_job():
+    read, fetch_asset = build_world()
+    original = read
+
+    def patched(path, timeout=30):
+        data = original(path, timeout)
+        if path == f'actions/runs/{PRODUCT_RUN}/attempts/{PRODUCT_ATTEMPT}/jobs?per_page=100':
+            data['jobs'].append({
+                'name': 'Publish the tested build to the dev channel',
+                'run_id': PRODUCT_RUN, 'run_attempt': PRODUCT_ATTEMPT, 'head_sha': SHA,
+                'conclusion': 'skipped', 'status': 'completed',
+            })
+            data['total_count'] = len(data['jobs'])
+        return data
+
+    assert provenance.verify(SHA, VERSION, patched, fetch_asset) == [
+        PRODUCT_RUN, PRODUCT_ATTEMPT, PUBLISHER_RUN, PUBLISHER_ATTEMPT]
 
 
 def test_missing_native_artifact_fails():

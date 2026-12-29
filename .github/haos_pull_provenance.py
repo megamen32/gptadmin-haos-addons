@@ -78,7 +78,10 @@ def verify_run_jobs(read, run, gate, *, product=False, manual=False):
             and all(j['run_id'] == run['id'] and j['run_attempt'] == run['run_attempt']
                     and j['head_sha'] == run['head_sha'] and j['status'] == 'completed'
                     and (j['conclusion'] == 'success' or (product and j['conclusion'] == 'skipped'
-                         and j['name'] in {OPTIONAL_WINDOWS_DIAGNOSTIC, OPTIONAL_MAIN_DEV_RELEASE}))
+                         and (j['name'] == OPTIONAL_WINDOWS_DIAGNOSTIC
+                              or (j['name'] == OPTIONAL_MAIN_DEV_RELEASE
+                                  and not manual and run.get('event') == 'push'
+                                  and run.get('head_branch') == 'main'))))
                     for j in jobs), 'incomplete jobs')
     require(sum(j['name'] == OPTIONAL_WINDOWS_DIAGNOSTIC for j in jobs) <= 1,
             'duplicate optional Windows diagnostic')
@@ -221,6 +224,12 @@ def verify_bezhands_withheld_release(identity, version, fetch, fetch_asset):
             "existing release is not published for this exact source")
     lines = release.get("body", "").splitlines()
     require(f"Public source: {identity.source}" in lines, "release does not bind the exact public source")
+    try:
+        fetch(f"repos/{identity.repository}/git/ref/tags/node-v{version}-{identity.source[:12]}", 30)
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise ValueError("withheld release must not have a node-v tag")
     names = {
         *(f"bezhands-{platform}-{arch}-{edition}.{extension}"
           for platform, extension in (("windows", "zip"), ("macos", "tar.gz"),

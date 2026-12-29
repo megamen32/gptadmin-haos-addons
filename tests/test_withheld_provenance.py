@@ -332,6 +332,23 @@ def test_node_tag_present_while_withheld_fails():
         provenance.verify(SHA, VERSION, read, fetch_asset)
 
 
+def test_bezhands_node_tag_present_while_withheld_fails_before_asset_checks():
+    identity = provenance.ci.Identity('megamen32/bezhands', 1235588595, SHA,
+                                      PRODUCT_RUN, PRODUCT_ATTEMPT)
+
+    def fetch(path, timeout=30):
+        if path == f'repos/{identity.repository}/releases/tags/v{VERSION}':
+            return {'tag_name': f'v{VERSION}', 'target_commitish': SHA, 'draft': False,
+                    'prerelease': False, 'published_at': '2026-12-17T19:58:00Z',
+                    'body': f'Public source: {SHA}', 'assets': []}
+        if path == f'repos/{identity.repository}/git/ref/tags/node-v{VERSION}-{SHA[:12]}':
+            return {'ref': f'refs/tags/node-v{VERSION}-{SHA[:12]}'}
+        raise AssertionError('unexpected read: ' + path)
+
+    with pytest.raises(ValueError, match='withheld release must not have a node-v tag'):
+        provenance.verify_bezhands_withheld_release(identity, int(VERSION), fetch, fetch)
+
+
 def test_checksum_mismatch_fails():
     first = sorted(BUNDLES)[0]
     lines = [f'{_digest(b"wrong")}  build/{name}' if name == first
@@ -373,6 +390,71 @@ def test_main_push_allows_only_skipped_dev_channel_job():
 
     assert provenance.verify(SHA, VERSION, patched, fetch_asset) == [
         PRODUCT_RUN, PRODUCT_ATTEMPT, PUBLISHER_RUN, PUBLISHER_ATTEMPT]
+
+
+def test_manual_release_rejects_skipped_dev_channel_job():
+    read, fetch_asset = manual_world()
+    original = read
+
+    def patched(path, timeout=30):
+        data = original(path, timeout)
+        if path == f'actions/runs/{PRODUCT_RUN}/attempts/{PRODUCT_ATTEMPT}/jobs?per_page=100':
+            data['jobs'].append({
+                'name': 'Publish the tested build to the dev channel',
+                'run_id': PRODUCT_RUN, 'run_attempt': PRODUCT_ATTEMPT, 'head_sha': SHA,
+                'conclusion': 'skipped', 'status': 'completed',
+            })
+            data['total_count'] = len(data['jobs'])
+        return data
+
+    with pytest.raises(ValueError, match='incomplete jobs'):
+        provenance.verify(SHA, VERSION, patched, fetch_asset)
+
+
+def test_renamed_pending_macos_files_are_not_public():
+    def file(name, data):
+        return {'file': name, 'sha256': _digest(data), 'bytes': len(data)}
+
+    windows = b'windows'
+    macos = b'macos'
+    manifest = {
+        'schema': 'gptadmin.desktop-installers/v1', 'source_commit': SHA,
+        'build_version': int(VERSION), 'ci_attempt': PRODUCT_ATTEMPT,
+        'installers': {
+            'windows': {
+                'status': 'ready', 'version': f'1.0.{VERSION}.0',
+                'ci_artifact': f'native-windows-{SHA}-attempt-{PRODUCT_ATTEMPT}',
+                'artifact': 'bezhands-setup.exe',
+                'files': [file('bezhands-setup.exe', windows),
+                          file('bezhands-setup.exe.sha256', b'checksum'),
+                          file('bezhands-setup.exe.build.json', b'{}')],
+                'build': {'source_commit': SHA, 'build_version': int(VERSION),
+                          'format': 'gptadmin.native-installer/v1', 'platform': 'windows',
+                          'version': f'1.0.{VERSION}.0', 'sha256': _digest(windows),
+                          'bytes': len(windows)},
+            },
+            'macos': {
+                'status': 'ad-hoc', 'version': f'1.0.{VERSION}',
+                'ci_artifact': f'native-macos-{SHA}-attempt-{PRODUCT_ATTEMPT}',
+                'artifact': 'bezhands-macos.dmg',
+                'files': [file('bezhands-macos.dmg', macos),
+                          file('bezhands-macos.dmg.sha256', b'checksum'),
+                          file('build-result.json', b'{}')],
+                'build': {'schema': 'gptadmin.macos-installer/v1', 'version': f'1.0.{VERSION}',
+                          'architectures': ['arm64', 'x86_64'], 'release_ready': False,
+                          'signing': 'ad-hoc-candidate', 'artifact': 'bezhands-macos.dmg',
+                          'source_commit': SHA, 'build_version': int(VERSION),
+                          'sha256': _digest(macos), 'bytes': len(macos)},
+            },
+        },
+    }
+
+    public = provenance.ci.desktop.validate_manifest(manifest, SHA, int(VERSION),
+                                                     product_name='bezhands')
+
+    assert {item['file'] for item in public} == {
+        'bezhands-setup.exe', 'bezhands-setup.exe.sha256', 'bezhands-setup.exe.build.json',
+    }
 
 
 def test_missing_native_artifact_fails():

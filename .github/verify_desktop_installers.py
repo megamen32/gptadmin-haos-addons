@@ -134,7 +134,7 @@ def validate_manifest(manifest: dict, source: str, version: int,
             binary = next(item for item in files if item["file"] == artifact)
             if any(binary[key] != record["build"][key] for key in ("sha256", "bytes")):
                 raise ValueError("desktop binary digest differs from build metadata")
-            published.extend(item for item in files if ready or item["file"] != "build-result.json")
+            published.extend(files if ready else ())
             continue
         keys = {"status", "version", "ci_artifact", "files", "build"} | ({"artifact"} if ready else {"reason"})
         if (set(record) != keys or record.get("status") != ("ready" if ready else "pending")

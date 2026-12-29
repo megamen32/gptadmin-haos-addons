@@ -310,7 +310,7 @@ def test_positive_fixture_verifies():
         PRODUCT_RUN, PRODUCT_ATTEMPT, PUBLISHER_RUN, PUBLISHER_ATTEMPT]
 
 
-def test_missing_node_ci_artifacts_require_release_checksum_proof():
+def test_missing_node_ci_artifacts_fail_even_when_release_has_checksums():
     read, fetch_asset = build_world()
     original = read
 
@@ -322,8 +322,8 @@ def test_missing_node_ci_artifacts_require_release_checksum_proof():
             data['total_count'] = len(data['artifacts'])
         return data
 
-    assert provenance.verify(SHA, VERSION, patched, fetch_asset) == [
-        PRODUCT_RUN, PRODUCT_ATTEMPT, PUBLISHER_RUN, PUBLISHER_ATTEMPT]
+    with pytest.raises(ValueError, match='missing or duplicated node CI artifact'):
+        provenance.verify(SHA, VERSION, patched, fetch_asset)
 
 
 def test_node_tag_present_while_withheld_fails():

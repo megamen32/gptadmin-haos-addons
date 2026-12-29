@@ -130,15 +130,11 @@ def verify_ci_run_artifacts(artifacts, identity, *, branch="main", manual=False)
             require(type(aid) is int and aid > 0 and aid not in seen_ids, 'invalid release artifact ID')
             seen_ids.add(aid)
         return
-    missing_nodes = set()
     for pair in ci.NODE_PAIRS:
         prefix = f'gptadmin-node-{pair}-{identity.source}-'
         found = [a for a in artifacts if isinstance(a.get('name'), str) and a['name'].startswith(prefix)]
-        if not found:
-            missing_nodes.add(pair)
-        else:
-            require(len(found) == 1, f'missing or duplicated node CI artifact for {pair}')
-            owned(found[0])
+        require(len(found) == 1, f'missing or duplicated node CI artifact for {pair}')
+        owned(found[0])
     native = {}
     for platform in ('windows', 'macos'):
         prefix = f'native-{platform}-{identity.source}-attempt-'
@@ -147,7 +143,6 @@ def verify_ci_run_artifacts(artifacts, identity, *, branch="main", manual=False)
         owned(found[0])
         native[platform] = int(found[0]['name'][len(prefix):])
     require(len(set(native.values())) == 1, 'native desktop artifacts span several attempts')
-    return missing_nodes
 
 
 def verify_withheld_release(identity, version, fetch, fetch_asset):
@@ -214,7 +209,6 @@ def verify_withheld_release(identity, version, fetch, fetch_asset):
         require(remote[package]["digest"] == "sha256:" + parts[0],
                 "node package differs from its released sidecar")
     require(set(remote) == expected, "existing release asset set is incomplete or duplicated")
-    return set(ci.NODE_PAIRS)
 
 
 def verify_bezhands_withheld_release(identity, version, fetch, fetch_asset):
@@ -300,7 +294,6 @@ def verify_bezhands_withheld_release(identity, version, fetch, fetch_asset):
             require(len(parts) == 2 and parts[1] == name and re.fullmatch(r"[0-9a-f]{64}", parts[0])
                     and remote[name]["digest"] == "sha256:" + parts[0],
                     "released node bundle differs from its sidecar")
-    return set(ci.NODE_PAIRS)
 
 
 def published_ci_run(release, sha, version):
@@ -354,7 +347,7 @@ def verify(sha, version, read=get, fetch_asset=None):
     verify_run_jobs(read, product, 'Public product CI gate', product=True, manual=manual)
     verify_run_jobs(read, publisher, 'Verify and publish the complete release')
     artifacts = page(read(f'actions/runs/{identity.run_id}/artifacts?per_page=100'), 'artifacts')
-    missing_nodes = verify_ci_run_artifacts(artifacts, identity, branch=branch, manual=manual) or set()
+    verify_ci_run_artifacts(artifacts, identity, branch=branch, manual=manual)
     private = product['head_commit']['message'].split('Source-Commit: ')[-1].strip()
     def evidence(path, timeout):
         result = release if path == REPO + 'releases/tags/v' + version else read(path.removeprefix(REPO))
@@ -367,10 +360,9 @@ def verify(sha, version, read=get, fetch_asset=None):
     release_assets = evidence(REPO + 'releases/tags/v' + version, 30).get('assets', [])
     verify_asset_names = {asset.get('name') for asset in release_assets if isinstance(asset, dict)}
     if 'bezhands-checksums.txt' in verify_asset_names:
-        release_nodes = verify_bezhands_withheld_release(identity, int(version), evidence, fetch_asset)
+        verify_bezhands_withheld_release(identity, int(version), evidence, fetch_asset)
     else:
-        release_nodes = verify_withheld_release(identity, int(version), evidence, fetch_asset)
-    require(missing_nodes <= release_nodes, 'missing CI node artifacts have no checksum-backed release proof')
+        verify_withheld_release(identity, int(version), evidence, fetch_asset)
     return [identity.run_id, identity.attempt, publisher['id'], publisher['run_attempt']]
 
 RELEVANT = ("VERSION", "deploy/server01/gptadmin_hub_standby/", "go-hub/",

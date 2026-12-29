@@ -19,7 +19,7 @@ try:
 except ImportError:
     import verify_desktop_installers as desktop
 
-PUBLIC_REPOSITORY = "megamen32/gptadmin_opensource"
+PUBLIC_REPOSITORY = "megamen32/bezhands"
 WORKFLOW_PATH = ".github/workflows/public-ci.yml"
 FULL_PAIRS = tuple(f"{platform}_{arch}" for platform in
                    ("linux", "darwin", "windows", "android") for arch in ("amd64", "arm64"))
@@ -137,13 +137,7 @@ def verify_completed_release(identity: Identity, version: int, *, fetch: Callabl
             raise ValueError("existing release asset set is incomplete or duplicated")
 
 
-def validate_run(run: dict, identity: Identity, *, source_repository: str | None = None,
-                 source_repository_id: int | None = None) -> None:
-    source_repository = identity.repository if source_repository is None else source_repository
-    source_repository_id = identity.repository_id if source_repository_id is None else source_repository_id
-    if (not isinstance(source_repository, str) or not source_repository or
-            type(source_repository_id) is not int or source_repository_id <= 0):
-        raise ValueError("invalid trusted source repository identity")
+def validate_run(run: dict, identity: Identity) -> None:
     expected = {"id": identity.run_id, "run_attempt": identity.attempt,
                 "head_sha": identity.source, "head_branch": "main", "event": "push",
                 "path": WORKFLOW_PATH, "name": "Public Product CI"}
@@ -151,9 +145,9 @@ def validate_run(run: dict, identity: Identity, *, source_repository: str | None
         raise ValueError("CI identity, source or run attempt changed")
     for key in ("repository", "head_repository"):
         repository = run.get(key) or {}
-        if (repository.get("id") != source_repository_id or
-                repository.get("full_name") != source_repository):
-            raise ValueError("CI source repository identity differs from the trusted source")
+        if (repository.get("id") != identity.repository_id or
+                repository.get("full_name") != identity.repository):
+            raise ValueError("CI repository identity differs from the publishing repository")
     status, conclusion = run.get("status"), run.get("conclusion")
     if status not in {"queued", "requested", "waiting", "pending", "in_progress", "completed"}:
         raise ValueError("unknown CI status")

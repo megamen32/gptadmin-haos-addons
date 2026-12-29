@@ -37,12 +37,12 @@ def _run(run_id, attempt, workflow_id, path, event, commit_message):
         'event': event, 'path': path, 'head_branch': 'main', 'head_sha': SHA,
         'status': 'completed', 'conclusion': 'success', 'name': 'Public Product CI',
         'head_commit': {'id': SHA, 'message': commit_message},
-        'repository': {'id': 1235588595, 'full_name': 'megamen32/gptadmin_opensource'},
-        'head_repository': {'id': 1235588595, 'full_name': 'megamen32/gptadmin_opensource'},
+        'repository': {'id': 1235588595, 'full_name': 'megamen32/bezhands'},
+        'head_repository': {'id': 1235588595, 'full_name': 'megamen32/bezhands'},
     }
 
 
-def test_validate_run_accepts_explicit_cross_repository_source():
+def test_validate_run_accepts_product_repository_by_default():
     run = _run(PRODUCT_RUN, PRODUCT_ATTEMPT, 381556670,
                '.github/workflows/public-ci.yml', 'push', 'Source-Commit: ' + SHA)
     run['repository'] = {'id': 1235588595, 'full_name': 'megamen32/bezhands'}
@@ -50,8 +50,7 @@ def test_validate_run_accepts_explicit_cross_repository_source():
     identity = provenance.ci.Identity(provenance.ci.PUBLIC_REPOSITORY,
                                       1235588595, SHA, PRODUCT_RUN, PRODUCT_ATTEMPT)
 
-    provenance.ci.validate_run(run, identity,
-                               source_repository='megamen32/bezhands', source_repository_id=1235588595)
+    provenance.ci.validate_run(run, identity)
 
 
 def test_validate_run_rejects_unexpected_source_repository():
@@ -61,9 +60,8 @@ def test_validate_run_rejects_unexpected_source_repository():
     identity = provenance.ci.Identity(provenance.ci.PUBLIC_REPOSITORY,
                                       1235588595, SHA, PRODUCT_RUN, PRODUCT_ATTEMPT)
 
-    with pytest.raises(ValueError, match='source repository identity'):
-        provenance.ci.validate_run(run, identity,
-                                   source_repository='megamen32/bezhands', source_repository_id=1235588595)
+    with pytest.raises(ValueError, match='repository identity'):
+        provenance.ci.validate_run(run, identity)
 
 
 def test_validate_run_keeps_same_repository_default():
@@ -312,10 +310,43 @@ def test_positive_fixture_verifies():
         PRODUCT_RUN, PRODUCT_ATTEMPT, PUBLISHER_RUN, PUBLISHER_ATTEMPT]
 
 
+def test_missing_node_ci_artifacts_fail_even_when_release_has_checksums():
+    read, fetch_asset = build_world()
+    original = read
+
+    def patched(path, timeout=30):
+        data = original(path, timeout)
+        if path == f'actions/runs/{PRODUCT_RUN}/artifacts?per_page=100':
+            data['artifacts'] = [a for a in data['artifacts']
+                                 if not a['name'].startswith('gptadmin-node-')]
+            data['total_count'] = len(data['artifacts'])
+        return data
+
+    with pytest.raises(ValueError, match='missing or duplicated node CI artifact'):
+        provenance.verify(SHA, VERSION, patched, fetch_asset)
+
+
 def test_node_tag_present_while_withheld_fails():
     read, fetch_asset = build_world(node_tag=True)
     with pytest.raises(ValueError, match='withheld release must not have a node-v tag'):
         provenance.verify(SHA, VERSION, read, fetch_asset)
+
+
+def test_bezhands_node_tag_present_while_withheld_fails_before_asset_checks():
+    identity = provenance.ci.Identity('megamen32/bezhands', 1235588595, SHA,
+                                      PRODUCT_RUN, PRODUCT_ATTEMPT)
+
+    def fetch(path, timeout=30):
+        if path == f'repos/{identity.repository}/releases/tags/v{VERSION}':
+            return {'tag_name': f'v{VERSION}', 'target_commitish': SHA, 'draft': False,
+                    'prerelease': False, 'published_at': '2026-12-17T19:58:00Z',
+                    'body': f'Public source: {SHA}', 'assets': []}
+        if path == f'repos/{identity.repository}/git/ref/tags/node-v{VERSION}-{SHA[:12]}':
+            return {'ref': f'refs/tags/node-v{VERSION}-{SHA[:12]}'}
+        raise AssertionError('unexpected read: ' + path)
+
+    with pytest.raises(ValueError, match='withheld release must not have a node-v tag'):
+        provenance.verify_bezhands_withheld_release(identity, int(VERSION), fetch, fetch)
 
 
 def test_checksum_mismatch_fails():
@@ -340,6 +371,90 @@ def test_publisher_job_failure_fails():
     read, fetch_asset = build_world(publisher_jobs=jobs)
     with pytest.raises(ValueError, match='incomplete jobs'):
         provenance.verify(SHA, VERSION, read, fetch_asset)
+
+
+def test_main_push_allows_only_skipped_dev_channel_job():
+    read, fetch_asset = build_world()
+    original = read
+
+    def patched(path, timeout=30):
+        data = original(path, timeout)
+        if path == f'actions/runs/{PRODUCT_RUN}/attempts/{PRODUCT_ATTEMPT}/jobs?per_page=100':
+            data['jobs'].append({
+                'name': 'Publish the tested build to the dev channel',
+                'run_id': PRODUCT_RUN, 'run_attempt': PRODUCT_ATTEMPT, 'head_sha': SHA,
+                'conclusion': 'skipped', 'status': 'completed',
+            })
+            data['total_count'] = len(data['jobs'])
+        return data
+
+    assert provenance.verify(SHA, VERSION, patched, fetch_asset) == [
+        PRODUCT_RUN, PRODUCT_ATTEMPT, PUBLISHER_RUN, PUBLISHER_ATTEMPT]
+
+
+def test_manual_release_rejects_skipped_dev_channel_job():
+    read, fetch_asset = manual_world()
+    original = read
+
+    def patched(path, timeout=30):
+        data = original(path, timeout)
+        if path == f'actions/runs/{PRODUCT_RUN}/attempts/{PRODUCT_ATTEMPT}/jobs?per_page=100':
+            data['jobs'].append({
+                'name': 'Publish the tested build to the dev channel',
+                'run_id': PRODUCT_RUN, 'run_attempt': PRODUCT_ATTEMPT, 'head_sha': SHA,
+                'conclusion': 'skipped', 'status': 'completed',
+            })
+            data['total_count'] = len(data['jobs'])
+        return data
+
+    with pytest.raises(ValueError, match='incomplete jobs'):
+        provenance.verify(SHA, VERSION, patched, fetch_asset)
+
+
+def test_renamed_pending_macos_files_are_not_public():
+    def file(name, data):
+        return {'file': name, 'sha256': _digest(data), 'bytes': len(data)}
+
+    windows = b'windows'
+    macos = b'macos'
+    manifest = {
+        'schema': 'gptadmin.desktop-installers/v1', 'source_commit': SHA,
+        'build_version': int(VERSION), 'ci_attempt': PRODUCT_ATTEMPT,
+        'installers': {
+            'windows': {
+                'status': 'ready', 'version': f'1.0.{VERSION}.0',
+                'ci_artifact': f'native-windows-{SHA}-attempt-{PRODUCT_ATTEMPT}',
+                'artifact': 'bezhands-setup.exe',
+                'files': [file('bezhands-setup.exe', windows),
+                          file('bezhands-setup.exe.sha256', b'checksum'),
+                          file('bezhands-setup.exe.build.json', b'{}')],
+                'build': {'source_commit': SHA, 'build_version': int(VERSION),
+                          'format': 'gptadmin.native-installer/v1', 'platform': 'windows',
+                          'version': f'1.0.{VERSION}.0', 'sha256': _digest(windows),
+                          'bytes': len(windows)},
+            },
+            'macos': {
+                'status': 'ad-hoc', 'version': f'1.0.{VERSION}',
+                'ci_artifact': f'native-macos-{SHA}-attempt-{PRODUCT_ATTEMPT}',
+                'artifact': 'bezhands-macos.dmg',
+                'files': [file('bezhands-macos.dmg', macos),
+                          file('bezhands-macos.dmg.sha256', b'checksum'),
+                          file('build-result.json', b'{}')],
+                'build': {'schema': 'gptadmin.macos-installer/v1', 'version': f'1.0.{VERSION}',
+                          'architectures': ['arm64', 'x86_64'], 'release_ready': False,
+                          'signing': 'ad-hoc-candidate', 'artifact': 'bezhands-macos.dmg',
+                          'source_commit': SHA, 'build_version': int(VERSION),
+                          'sha256': _digest(macos), 'bytes': len(macos)},
+            },
+        },
+    }
+
+    public = provenance.ci.desktop.validate_manifest(manifest, SHA, int(VERSION),
+                                                     product_name='bezhands')
+
+    assert {item['file'] for item in public} == {
+        'bezhands-setup.exe', 'bezhands-setup.exe.sha256', 'bezhands-setup.exe.build.json',
+    }
 
 
 def test_missing_native_artifact_fails():

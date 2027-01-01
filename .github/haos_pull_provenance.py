@@ -12,8 +12,10 @@ import time
 
 if __package__:
     from . import wait_ci_release as ci
+    from . import attested_receipt
 else:
     import wait_ci_release as ci
+    import attested_receipt
 
 REPO = 'repos/' + ci.PUBLIC_REPOSITORY + '/'
 IMAGE = 'ghcr.io/megamen32/gptadmin-haos-addons'
@@ -98,6 +100,7 @@ def verify_run_jobs(read, run, gate, *, product=False, manual=False):
         lifecycle = [s for s in ubuntu.get('steps', []) if s.get('name') == MANUAL_RELEASE_LIFECYCLE]
         require(len(lifecycle) == 1 and lifecycle[0].get('status') == 'completed'
                 and lifecycle[0].get('conclusion') == 'success', 'missing exact Ubuntu lifecycle')
+    return jobs
 
 
 def verify_exact_run(read, run, sha):
@@ -234,6 +237,12 @@ def verify_bezhands_withheld_release(identity, version, fetch, fetch_asset):
         pass
     else:
         raise ValueError("withheld release must not have a node-v tag")
+    verify_bezhands_release_assets(identity, version, release, fetch_asset)
+
+
+def verify_bezhands_release_assets(identity, version, release, fetch_asset, *, verified_receipt=False):
+    # The receipt path already verifies its exact Node route; historical
+    # callers use the withheld wrapper with its unchanged tag gate.
     names = {
         *(f"bezhands-{platform}-{arch}-{edition}.{extension}"
           for platform, extension in (("windows", "zip"), ("macos", "tar.gz"),
@@ -286,8 +295,10 @@ def verify_bezhands_withheld_release(identity, version, fetch, fetch_asset):
             and "sha256:" + hashlib.sha256(manifest_data).hexdigest() == manifest_asset["digest"],
             "downloaded desktop manifest digest or size differs from GitHub")
     manifest = ci.desktop.parse_json(manifest_data)
-    public_files = ci.desktop.validate_manifest(manifest, identity.source, version,
-                                                product_name="bezhands")
+    public_files = ci.desktop.validate_manifest(
+        manifest, identity.source, version, product_name="bezhands",
+        attempt=identity.attempt if verified_receipt else None,
+        attested_ad_hoc=verified_receipt)
     names |= {item["file"] for item in public_files}
     require(set(remote) == names, "existing release asset set is incomplete or duplicated")
     for item in public_files:
@@ -353,27 +364,32 @@ def verify(sha, version, read=get, fetch_asset=None, *, main_sha=None):
             'stable tag moved or disagrees with source')
     release = read('releases/tags/v' + version)
     run_id = published_ci_run(release, sha, version)
-    runs = page(read(f'actions/runs?head_sha={sha}&per_page=100'), 'workflow_runs')
-    products = [r for r in runs if r['id'] == run_id]
-    require(len(products) == 1, 'approved Public CI run is absent or ambiguous')
-    product = products[0]
-    publisher_rows = [r for r in runs if r['workflow_id'] == 407620373 and r['conclusion'] == 'success']
-    require(len(publisher_rows) == 1, 'successful official publisher is absent or ambiguous')
-    publisher = publisher_rows[0]
+    receipt = None
+    if attested_receipt.source_requires_receipt(sha, read):
+        receipt, product, publisher = attested_receipt.consume(read, fetch_asset, release, sha, version, run_id)
+    else:
+        runs = page(read(f'actions/runs?head_sha={sha}&per_page=100'), 'workflow_runs')
+        products = [r for r in runs if r['id'] == run_id]
+        require(len(products) == 1, 'approved Public CI run is absent or ambiguous')
+        product = products[0]
+        publisher_rows = [r for r in runs if r['workflow_id'] == 407620373 and r['conclusion'] == 'success']
+        require(len(publisher_rows) == 1, 'successful official publisher is absent or ambiguous')
+        publisher = publisher_rows[0]
     identity = ci.Identity(ci.PUBLIC_REPOSITORY, 1235588595, sha, run_id, product['run_attempt'])
     require(product.get('workflow_id') == PRODUCT_WORKFLOW_ID and type(identity.attempt) is int and identity.attempt > 0,
             'approved run is not an exact Public Product CI attempt')
-    manual = product['event'] == 'workflow_dispatch'
     branch = product['head_branch']
-    if manual:
-        require(branch == 'release/' + version and product['path'] == ci.WORKFLOW_PATH
-                and product['name'] == 'Public Product CI'
-                and all(product[k]['id'] == identity.repository_id and
-                        product[k]['full_name'] == identity.repository
-                        for k in ('repository', 'head_repository')),
-                'foreign manual Public Product CI run')
-    else:
-        ci.validate_run(product, identity)
+    manual = product['event'] == 'workflow_dispatch' and (receipt is None or branch != 'main')
+    if receipt is None:
+        if manual:
+            require(branch == 'release/' + version and product['path'] == ci.WORKFLOW_PATH
+                    and product['name'] == 'Public Product CI'
+                    and all(product[k]['id'] == identity.repository_id and
+                            product[k]['full_name'] == identity.repository
+                            for k in ('repository', 'head_repository')),
+                    'foreign manual Public Product CI run')
+        else:
+            ci.validate_run(product, identity)
     require(re.fullmatch(r'.*\nSource-Commit: [a-f0-9]{40}\s*', product['head_commit']['message'], re.S)
             and product['head_commit']['id'] == sha, 'missing snapshot provenance')
     require(publisher['path'] == '.github/workflows/publish-full-release.yml'
@@ -383,10 +399,13 @@ def verify(sha, version, read=get, fetch_asset=None, *, main_sha=None):
             'foreign publisher')
     verify_exact_run(read, product, sha)
     verify_exact_run(read, publisher, sha)
-    verify_run_jobs(read, product, 'Public product CI gate', product=True, manual=manual)
-    verify_run_jobs(read, publisher, 'Verify and publish the complete release')
-    artifacts = page(read(f'actions/runs/{identity.run_id}/artifacts?per_page=100'), 'artifacts')
-    verify_ci_run_artifacts(artifacts, identity, branch=branch, manual=manual)
+    product_jobs = verify_run_jobs(read, product, 'Public product CI gate', product=True, manual=manual)
+    publisher_jobs = verify_run_jobs(read, publisher, 'Verify and publish the complete release')
+    if receipt is None:
+        artifacts = page(read(f'actions/runs/{identity.run_id}/artifacts?per_page=100'), 'artifacts')
+        verify_ci_run_artifacts(artifacts, identity, branch=branch, manual=manual)
+    else:
+        attested_receipt.verify_required_jobs(product_jobs, publisher_jobs, receipt['node_route']['kind'])
     private = product['head_commit']['message'].split('Source-Commit: ')[-1].strip()
     def evidence(path, timeout):
         result = release if path == REPO + 'releases/tags/v' + version else read(path.removeprefix(REPO))
@@ -398,7 +417,10 @@ def verify(sha, version, read=get, fetch_asset=None, *, main_sha=None):
         return result
     release_assets = evidence(REPO + 'releases/tags/v' + version, 30).get('assets', [])
     verify_asset_names = {asset.get('name') for asset in release_assets if isinstance(asset, dict)}
-    if 'bezhands-checksums.txt' in verify_asset_names:
+    if receipt is not None:
+        require('bezhands-checksums.txt' in verify_asset_names, 'attested source requires the BezHands asset format')
+        verify_bezhands_release_assets(identity, int(version), release, fetch_asset, verified_receipt=True)
+    elif 'bezhands-checksums.txt' in verify_asset_names:
         verify_bezhands_withheld_release(identity, int(version), evidence, fetch_asset)
     else:
         verify_withheld_release(identity, int(version), evidence, fetch_asset)

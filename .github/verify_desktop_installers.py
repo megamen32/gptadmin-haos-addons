@@ -97,8 +97,9 @@ def _filenames(platform: str, artifact: str) -> set[str]:
 
 
 def validate_manifest(manifest: dict, source: str, version: int,
-                      *, attempt: int | None = None, product_name: str = "gptadmin") -> list[dict]:
-    """Return only public native files; a pending Mac candidate remains CI-only."""
+                      *, attempt: int | None = None, product_name: str = "gptadmin",
+                      attested_ad_hoc: bool = False) -> list[dict]:
+    """Return public native files under the historical or authenticated producer contract."""
     _identity(source, version)
     if (set(manifest) != {"schema", "source_commit", "build_version", "ci_attempt", "installers"}
             or manifest.get("schema") != SCHEMA
@@ -134,7 +135,13 @@ def validate_manifest(manifest: dict, source: str, version: int,
             binary = next(item for item in files if item["file"] == artifact)
             if any(binary[key] != record["build"][key] for key in ("sha256", "bytes")):
                 raise ValueError("desktop binary digest differs from build metadata")
-            published.extend(files if ready else ())
+            if ready:
+                published.extend(files)
+            elif attested_ad_hoc:
+                # The receipt-producing release publisher explicitly includes
+                # the ad-hoc DMG and its sidecar, not private build metadata.
+                # Historical releases retain the previous stricter policy.
+                published.extend(item for item in files if item["file"] != "build-result.json")
             continue
         keys = {"status", "version", "ci_artifact", "files", "build"} | ({"artifact"} if ready else {"reason"})
         if (set(record) != keys or record.get("status") != ("ready" if ready else "pending")

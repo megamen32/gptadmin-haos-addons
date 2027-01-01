@@ -170,6 +170,13 @@ def build_world(*, node_tag=False, checksums=None, sidecar=None, manifest=None,
     def read(path, timeout=30):
         if path.endswith('git/ref/heads/main'):
             return {'ref': 'refs/heads/main', 'object': {'type': 'commit', 'sha': SHA}}
+        if path == 'git/commits/' + SHA:
+            return {'sha': SHA, 'tree': {'sha': 'c' * 40}}
+        if path == 'git/trees/' + 'c' * 40:
+            return {'sha': 'c' * 40, 'truncated': False, 'tree': [
+                {'path': 'tools', 'type': 'tree', 'mode': '040000', 'sha': 'd' * 40}]}
+        if path == 'git/trees/' + 'd' * 40:
+            return {'sha': 'd' * 40, 'truncated': False, 'tree': []}
         if path.startswith('actions/runs?head_sha='):
             return {'total_count': 2, 'workflow_runs': [product, resolved_publisher]}
         if path == f'actions/runs/{PRODUCT_RUN}/attempts/{PRODUCT_ATTEMPT}/jobs?per_page=100':

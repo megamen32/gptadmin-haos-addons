@@ -20,6 +20,10 @@ IMAGE = 'ghcr.io/megamen32/gptadmin-haos-addons'
 LEGACY = 'actions/workflows/350593334'
 PUBLISHER = 'actions/workflows/407620373'
 SOURCE = Path('gptadmin-source')
+MAIN_ANCHOR = 'refs/haos/public-main'
+# The public main can acquire the dev-release workflow after a stable tag.
+# No other changed path is eligible for this exception.
+DEV_PUBLICATION_WORKFLOW = b'.github/workflows/publish-dev-release.yml'
 APP = 'gptadmin_hub_standby'
 PAYLOAD = (APP, 'README.md', 'repository.yaml', 'SOURCE.json')
 
@@ -316,11 +320,37 @@ def published_ci_run(release, sha, version):
     return int(match[1])
 
 
-def verify(sha, version, read=get, fetch_asset=None):
+def stable_source(main, version, read=get):
+    """Resolve the version's exact stable commit against a pinned main observation."""
+    require(re.fullmatch(r'[1-9][0-9]*', version) and re.fullmatch(r'[0-9a-f]{40}', main),
+            'invalid release identity')
+    main_ref = read('git/ref/heads/main')
+    main_obj = main_ref.get('object') or {}
+    require(main_ref.get('ref') == 'refs/heads/main' and main_obj.get('type') == 'commit'
+            and main_obj.get('sha') == main,
+            'stale public main')
+    tag = 'v' + version
+    ref = read('git/ref/tags/' + tag)
+    obj = ref.get('object') or {}
+    sha = obj.get('sha', '')
+    require(ref.get('ref') == 'refs/tags/' + tag and obj.get('type') == 'commit'
+            and isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha),
+            'stable tag is not an exact commit')
+    if sha != main:
+        comparison = read(f'compare/{sha}...{main}')
+        require(comparison.get('status') == 'ahead'
+                and (comparison.get('base_commit') or {}).get('sha') == sha
+                and (comparison.get('merge_base_commit') or {}).get('sha') == sha,
+                'stable tag is not an ancestor of pinned public main')
+    return sha
+
+
+def verify(sha, version, read=get, fetch_asset=None, *, main_sha=None):
     fetch_asset = fetch_asset or ci.github_asset_bytes
     require(re.fullmatch(r'[1-9][0-9]*', version) and re.fullmatch(r'[0-9a-f]{40}', sha),
             'invalid release identity')
-    require(read('git/ref/heads/main')['object']['sha'] == sha, 'stale public main')
+    require(stable_source(sha if main_sha is None else main_sha, version, read) == sha,
+            'stable tag moved or disagrees with source')
     release = read('releases/tags/v' + version)
     run_id = published_ci_run(release, sha, version)
     runs = page(read(f'actions/runs?head_sha={sha}&per_page=100'), 'workflow_runs')
@@ -393,9 +423,37 @@ def git(*args, cwd='.'):
     return subprocess.check_output(['git', *args], cwd=cwd, timeout=120, text=True).strip()
 
 
-def current(repo, label):
+def current(repo, label, expected=None):
     sha, ref = git('ls-remote', 'origin', 'refs/heads/main', cwd=repo).split()
-    require(ref == 'refs/heads/main' and sha == git('rev-parse', 'HEAD', cwd=repo), label + ' main moved')
+    if expected is None:
+        expected = git('rev-parse', 'HEAD', cwd=repo)
+    require(ref == 'refs/heads/main' and sha == expected, label + ' main moved')
+
+
+def require_source_tree(stable, main):
+    if stable == main:
+        return
+    names = subprocess.check_output(
+        ['git', '-C', str(SOURCE), 'diff', '--name-only', '--no-renames',
+         '-z', stable, main, '--'], timeout=30)
+    require(set(names.rstrip(b'\0').split(b'\0')) == {DEV_PUBLICATION_WORKFLOW},
+            'public main contains changes beyond the dev publication workflow')
+
+
+def pin_source():
+    current(SOURCE, 'public')
+    main = git('rev-parse', 'HEAD', cwd=SOURCE)
+    version = (SOURCE / 'VERSION').read_text().strip()
+    stable = stable_source(main, version)
+    if stable != main:
+        git('fetch', '--no-tags', '--depth=1', 'origin', stable, cwd=SOURCE)
+    require_source_tree(stable, main)
+    git('update-ref', MAIN_ANCHOR, main, cwd=SOURCE)
+    git('checkout', '--detach', stable, cwd=SOURCE)
+    require(git('rev-parse', 'HEAD', cwd=SOURCE) == stable
+            and (SOURCE / 'VERSION').read_text().strip() == version,
+            'stable checkout identity mismatch')
+    return main, stable, version
 
 
 def digest(value):
@@ -434,7 +492,14 @@ def promote(name, expected):
 def guard():
     fence(get)
     current('.', 'destination')
-    current(SOURCE, 'public')
+    main = git('rev-parse', MAIN_ANCHOR, cwd=SOURCE)
+    current(SOURCE, 'public', main)
+    sha = git('rev-parse', 'HEAD', cwd=SOURCE)
+    require(not git('status', '--porcelain', '--untracked-files=all', cwd=SOURCE),
+            'stable checkout is not clean')
+    version = (SOURCE / 'VERSION').read_text().strip()
+    require(stable_source(main, version) == sha, 'stable tag moved or disagrees with checkout')
+    require_source_tree(sha, main)
 
 
 def payload(root):
@@ -450,10 +515,10 @@ def payload(root):
 
 
 def prepare(tmp):
+    fence(get)
+    current('.', 'destination')
+    main, sha, version = pin_source()
     guard()
-    sha = git('rev-parse', 'HEAD', cwd=SOURCE)
-    version = (SOURCE / 'VERSION').read_text().strip()
-    require(re.fullmatch('[1-9][0-9]*', version), 'invalid version')
     previous = json.loads(Path('SOURCE.json').read_text())
     old = previous['source_ref']
     require(re.fullmatch('[a-f0-9]{40}', old), 'invalid installed source')
@@ -474,7 +539,7 @@ def prepare(tmp):
     elif before == after and old != sha:
         require(previous['node_version'] == version and inspect(':' + previous['app_version']), 'missing legacy image')
         return 'unchanged'
-    ids = verify(sha, version)
+    ids = verify(sha, version, main_sha=main)
     out = tmp / 'gptadmin-haos-addons'
     subprocess.run(['bash', 'scripts/export_haos_app_repository.sh', '--output', str(out),
                     '--source-ref', sha], cwd=SOURCE, check=True, timeout=60, env={'PATH': os.environ['PATH']})
@@ -506,7 +571,8 @@ def record(tmp):
     expected = digest(json.loads((tmp / 'haos-image-metadata.json').read_text())['containerimage.digest'])
     require(inspect('@' + expected) == expected and inspect(':' + meta['app_version']) is None,
             'missing digest or immutable version collision')
-    ids = verify(meta['source_ref'], meta['node_version'])
+    ids = verify(meta['source_ref'], meta['node_version'],
+                 main_sha=git('rev-parse', MAIN_ANCHOR, cwd=SOURCE))
     require(ids == json.loads((tmp / 'runs.json').read_text()), 'CI attempt changed')
     Path('IMAGE.json').write_text(json.dumps(dict(source=meta, digest=expected, runs=ids), indent=2) + '\n')
     git('add', '--', *PAYLOAD, 'IMAGE.json')
